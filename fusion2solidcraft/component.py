@@ -8,7 +8,7 @@ renamed to Fusion's names, so later steps can name bodies the way Fusion did. Wh
 inputs were not recorded (combine targets and tools, split tools) the candidates are tried in turn
 and the one that reproduces Fusion's bodies is kept.
 
-usage: rebuild_component.py <timeline.json> <component> <out.json> [--report report.json] [--upto N]
+usage: f2s component <timeline.json> <component> <out.json> [--report report.json] [--upto N]
 """
 import argparse
 import copy
@@ -17,13 +17,12 @@ import json
 import math
 import os
 import subprocess
-import sys
 import tempfile
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import timeline_to_solidcraft as t2sc  # noqa: E402  (sketches, extrudes, fillets, chamfers)
+from . import translate as t2sc  # sketches, extrudes, fillets, chamfers
+from .solidcraft import DEFAULT_CLI as CLI
+from .translate import axis_param, frame_point
 
-CLI = t2sc.DEFAULT_CLI
 WORK = tempfile.mkdtemp(prefix="rebuild_component_")
 VOL_TOL = 0.002      # relative volume difference accepted per body
 POS_TOL = 0.05       # mm, centre of mass
@@ -137,38 +136,6 @@ def renames(pairs):
 
 # --------------------------------------------------------------------------- geometry helpers
 
-def frame_point(frame, uv):
-    o, x, y = frame["origin"], frame["x_dir"], frame["y_dir"]
-    return [o[i] + uv[0] * x[i] + uv[1] * y[i] for i in range(3)]
-
-
-def axis_param(step, ctx):
-    """A revolve or pattern axis as SolidCraft takes it, in component space."""
-    ag = step.get("axis_geometry") or {}
-    obj = ag.get("object")
-    if obj in ("SketchLine",) or (step.get("axis") or {}).get("kind") == "SketchLine":
-        ax = step.get("axis") or {}
-        frame = None
-        for p in step.get("profiles") or []:
-            frame = (ctx.get("frames") or {}).get(p.get("sketch"))
-            if frame:
-                break
-        s, e = ax.get("start"), ax.get("end")
-        if frame and s and e:
-            a, b = frame_point(frame, s[:2]), frame_point(frame, e[:2])
-            return {"origin": a, "dir": [b[i] - a[i] for i in range(3)]}
-    if ag.get("geometry") in ("Cylinder", "Cone", "Torus") and ag.get("origin") and ag.get("axis"):
-        return {"origin": ag["origin"], "dir": ag["axis"]}
-    if ag.get("geometry") in ("Circle3D", "Arc3D") and ag.get("center") and ag.get("normal"):
-        return {"origin": ag["center"], "dir": ag["normal"]}
-    if ag.get("geometry") in ("InfiniteLine3D", "Line3D"):
-        if ag.get("origin") and ag.get("direction"):
-            return {"origin": ag["origin"], "dir": ag["direction"]}
-        if ag.get("start") and ag.get("end"):
-            return {"origin": ag["start"], "dir": [ag["end"][i] - ag["start"][i] for i in range(3)]}
-    raise t2sc.Skip("axis not usable: {}".format(json.dumps(ag)[:200]))
-
-
 def plane_param(g):
     if not g:
         return None
@@ -232,19 +199,7 @@ class Builder:
         prof = params.get("profiles")
         if not (isinstance(prof, list) and prof and isinstance(prof[0], dict) and "_fusion" in prof[0]):
             return params
-        picks = []
-        for p in prof:
-            f = p["_fusion"]
-            cands = self.ctx["profiles"].get(f["sketch"]) or []
-            area, cen = f.get("area"), f.get("centroid")
-            same = [q for q in cands if area and abs(q["area_mm2"] - area) <= max(0.02, 0.005 * area)]
-            if not same:
-                raise t2sc.Skip("profile of area {} not found in {} (have {})".format(
-                    area, f["sketch"], [round(q["area_mm2"], 3) for q in cands]))
-            # Fusion's areaProperties().centroid is in SKETCH space (recorded as "centroid_model").
-            best = min(same, key=lambda q: math.dist(q["centroid_sketch"], cen[:2]) if cen else 0)
-            if best["index"] not in picks:
-                picks.append(best["index"])
+        picks = t2sc.match_profiles(prof, self.ctx["profiles"])
         params["profiles"] = picks
         params["exact_regions"] = True
         return params
@@ -287,6 +242,12 @@ class Builder:
                     st.pop("to_point_missing", None)
                     t2sc.emit_extrude(st, out, self.ctx)
                     out[-1]["params"]["_box_distance"] = True
+                if t2sc.text_picks(step)[0]:
+                    drawn = t2sc.draw_texts(CLI, out)[0]
+                    for c in drawn:
+                        if c["command"] == "solid.extrude":
+                            c["params"] = self.resolve(c["params"])
+                    return self.with_participants(step, [drawn], prev)
                 p = out[-1]["params"]
             else:
                 try:

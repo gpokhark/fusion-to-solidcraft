@@ -6,52 +6,27 @@ This is the part that makes a migrated part *editable* rather than a frozen soli
 gives you geometry; this gives you the recipe -- parameters, sketches, and features that still
 rebuild when you change a dimension.
 
-    python timeline_to_solidcraft.py part.timeline.json -o part.json
-    python timeline_to_solidcraft.py ~/cad/fusion-timeline --all      translate a whole tree
-    python timeline_to_solidcraft.py part.timeline.json --verify      build it and report measures
+    f2s translate part.timeline.json -o part.json
+    f2s translate ~/cad/fusion-timeline --all      translate a whole tree
+    f2s translate part.timeline.json --verify      build it and report measures
 
 Every step is either translated or recorded as untranslated with a reason. Nothing is dropped
 quietly: a half-migrated part that claims to be whole is worse than one that admits the gap.
 """
 
 import argparse
+import copy
 import json
+import math
 import re
 import os
-import shutil
 import subprocess
 import sys
+import tempfile
+
+from .solidcraft import DEFAULT_CLI
 
 HOME = os.path.expanduser("~")
-
-
-def find_cli():
-    """Locate solidcraft-cli: $SOLIDCRAFT_CLI, PATH, a local cargo build, then a portable unzip."""
-    env = os.environ.get("SOLIDCRAFT_CLI")
-    if env and os.path.exists(env):
-        return env
-    exe = "solidcraft-cli.exe" if os.name == "nt" else "solidcraft-cli"
-    found = shutil.which(exe) or shutil.which("solidcraft-cli")
-    if found:
-        return found
-    if os.name == "nt":
-        for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramW6432")):
-            p = os.path.join(base or "", "SolidCraft", exe)
-            if base and os.path.exists(p):
-                return p
-    here = os.path.dirname(os.path.abspath(__file__))
-    for rel in ("../../target/release", "../../target/debug"):
-        p = os.path.join(here, rel, exe)
-        if os.path.exists(p):
-            return os.path.abspath(p)
-    import glob
-    for p in sorted(glob.glob(os.path.join(
-            os.path.expanduser("~"), "tools", "solidcraft", "*", exe)), reverse=True):
-        return p
-    return exe  # let the OS report it, with a name the user recognises
-
-
-DEFAULT_CLI = find_cli()
 
 
 # Fusion's FeatureOperations enum arrives as a number; these are its documented values.
@@ -70,7 +45,7 @@ ORIGIN_PLANES = {"XY", "XZ", "YZ"}
 # The origin planes expressed as frames, so a sketch's plane can be reasoned about uniformly.
 PLANE_FRAMES = {
     "XY": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]},
-    "XZ": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]},
+    "XZ": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, -1]},
     "YZ": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]},
 }
 
@@ -223,6 +198,7 @@ def emit_sketch(step, out, ctx):
                 "sketch is on {} and carries no usable coordinate frame".format(
                     plane or "an unnamed plane"))
 
+    ctx.setdefault("planes", {})[sk.get("name")] = spec   # a text-only sketch still has a plane
     ctx["sketch_seq"] = ctx.get("sketch_seq", 0) + 1
     sc_name = "{}{} [{}]".format(ctx.get("sketch_prefix", ""), sk.get("name") or "Sketch", ctx["sketch_seq"])
     out.append({"command": "sketch.create", "params": {"plane": spec, "name": sc_name}})
@@ -415,14 +391,123 @@ def profiles_param(step, ctx):
     return picks or "all"
 
 
+def through_all_params(step, ctx):
+    """A Through All extrude. Fusion does not record which way it ran, but the faces it left do:
+    whichever side of the sketch plane they are on is the side it cut."""
+    frame = next((f for f in ((ctx.get("frames") or {}).get(p.get("sketch"))
+                              for p in step.get("profiles") or []) if f), None)
+    sides = set()
+    if frame and step.get("face_points"):
+        x, y, o = frame["x_dir"], frame["y_dir"], frame["origin"]
+        n = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]]
+        for q in step["face_points"]:
+            s = sum((q[i] - o[i]) * n[i] for i in range(3))
+            if abs(s) > 1e-4:
+                sides.add("positive" if s > 0 else "negative")
+    if not sides and op_of(step) != "cut":
+        raise Skip("through-all extrude with no faces to tell which way it ran")
+    params = {"through_all": True}
+    if len(sides) == 1:
+        params["direction"] = sides.pop()
+    else:
+        params["through_all2"] = True   # both sides, or a cut that left no faces to read
+    return params
+
+
+def text_picks(step):
+    """The sketch texts a feature was given: those recorded in full, and how many were not."""
+    texts = [u for u in step.get("profiles_unmapped") or [] if u.get("type") == "SketchText"]
+    return [u for u in texts if u.get("text")], sum(1 for u in texts if not u.get("text"))
+
+
+def text_targets(step, ctx, params, texts):
+    """Where each text of an extrude belongs: ({id(text): (box, built volume)}).
+
+    Letters that made new bodies are sized by those bodies, which are right even when Fusion
+    reports the text in a substitute font, and they say which way the extrude went. Otherwise
+    the text's own box is all there is.
+    """
+    out = {id(u): (u.get("bbox_model"), None) for u in texts}
+    new = ctx.get("new_bodies")
+    sketches = {u["text"].get("sketch") for u in texts}
+    if not new or step.get("profiles") or params.get("operation") != "new" or len(sketches) != 1:
+        return out
+    plane = (ctx.get("planes") or {}).get(sketches.pop())
+    frame = plane if isinstance(plane, dict) else PLANE_FRAMES.get(plane)
+    if not frame:
+        return out
+    o, x, y = frame["origin"], frame["x_dir"], frame["y_dir"]
+    n = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]]
+    corners = [(b[i][0], b[j][1], b[k][2]) for b in (body["bbox"] for body in new)
+               for i in (0, 1) for j in (0, 1) for k in (0, 1)]
+    local = [[sum((p[i] - o[i]) * a[i] for i in range(3)) for p in corners] for a in (x, y, n)]
+    if "distance" in params and "direction" not in params \
+            and not str(params["distance"]).startswith("-") and max(local[2]) <= 1e-3:
+        params["direction"] = "negative"
+
+    lo, hi = [min(local[0]), min(local[1])], [max(local[0]), max(local[1])]
+    volumes = [body.get("volume_mm3") for body in new]
+    built = None if None in volumes else sum(volumes) / len(texts)
+    if len(texts) == 1:
+        out[id(texts[0])] = ([lo, hi], built)
+        return out
+    # Several texts: keep where they sit against each other, scaled to what was built.
+    drawn = [_extent(u["text"].get("outline")) or u.get("bbox_model") for u in texts]
+    if None in drawn:
+        return out
+    a = [min(b[0][i] for b in drawn) for i in (0, 1)]
+    k = [(hi[i] - lo[i]) / (max(b[1][i] for b in drawn) - a[i]) for i in (0, 1)]
+    for u, b in zip(texts, drawn):
+        out[id(u)] = ([[lo[i] + (b[j][i] - a[i]) * k[i] for i in (0, 1)] for j in (0, 1)], built)
+    return out
+
+
+def _extent(outline):
+    pts = [p for line in outline or [] for p in line]
+    if not pts:
+        return None
+    return [[min(p[i] for p in pts) for i in (0, 1)], [max(p[i] for p in pts) for i in (0, 1)]]
+
+
+def emit_text_extrude(step, out, ctx, params, texts):
+    """Extrude sketch text: the words go into a sketch of their own, so that extruding all of it
+    takes the letters and nothing else."""
+    by_sketch = {}
+    for u in texts:
+        by_sketch.setdefault(u["text"].get("sketch"), []).append(u)
+    targets = text_targets(step, ctx, params, texts)
+    depth = (step.get("distance") or step.get("depth") or {}).get("value_mm")
+    for sketch, group in by_sketch.items():
+        plane = (ctx.get("planes") or {}).get(sketch)
+        if plane is None:
+            raise Skip("text on sketch {}, which was not translated".format(sketch))
+        ctx["text_seq"] = ctx.get("text_seq", 0) + 1
+        name = "{}{} text [{}]".format(ctx.get("sketch_prefix", ""), sketch, ctx["text_seq"])
+        out.append({"command": "sketch.create", "params": {"plane": plane, "name": name}})
+        for u in group:
+            box, built = targets[id(u)]
+            out.append({"command": "sketch.text", "params": {"_fusion_text": dict(
+                u["text"], box=box, built=built, depth=abs(depth) if depth else None)}})
+        out.append({"command": "sketch.finish", "params": {}})
+        p = {k: v for k, v in params.items() if k not in ("profiles", "sketch")}
+        out.append({"command": "solid.extrude", "params": dict(p, sketch=name)})
+
+
 def emit_extrude(step, out, ctx):
+    texts, lost = text_picks(step)
+    if lost and not texts and not step.get("profiles"):
+        # "all" would extrude whatever else happens to be drawn in the sketch.
+        raise Skip("extrudes sketch text that was not captured: re-run ExtractTimeline")
     d = expr(step.get("distance"))
     to = step.get("to_point")
-    if not d and not to:
+    through = step.get("extent_definition") == "ThroughAllExtentDefinition"
+    if not d and not to and not through:
         raise Skip("no distance expression and no target ({})".format(
             step.get("extent_definition") or "unknown extent"))
 
-    if d:
+    if through and not d and not to:
+        params = through_all_params(step, ctx)
+    elif d:
         params = {"distance": d}
     else:
         # "To object": the extrude runs until it meets something. Saying where that something is
@@ -431,20 +516,71 @@ def emit_extrude(step, out, ctx):
         off = expr(step.get("to_offset"))
         if off and not str(off).startswith("0"):
             params["to_offset"] = off
-    params.update({"profiles": profiles_param(step, ctx), "operation": op_of(step)})
+    params["operation"] = op_of(step)
+    if step.get("profiles") or not texts:
+        params["profiles"] = profiles_param(step, ctx)
+    else:
+        params["profiles"] = None
     _sk = {(x.get("_fusion") or {}).get("sketch") for x in params["profiles"]} if isinstance(params["profiles"], list) else set()
     if len(_sk) == 1 and None not in _sk:
         params["sketch"] = _sk.pop()
+    drawn = params["profiles"] is not None
+    if not drawn:
+        del params["profiles"]
     t = expr(step.get("taper"))
     if t and not str(t).startswith("0"):
         params["taper"] = t
-    if str(step.get("extent_type")) == "2" or step.get("is_symmetric") in (True, "True"):
+    if (str(step.get("extent_type")) == "2" or step.get("is_symmetric") in (True, "True")) \
+            and "through_all" not in params:
         params["direction"] = "symmetric"
     d2 = expr(step.get("distance_two"))
     if d2:
         params["distance2"] = d2
-    out.append({"command": "solid.extrude", "params": params})
-    return {}
+    if drawn:
+        out.append({"command": "solid.extrude", "params": params})
+    if texts:
+        emit_text_extrude(step, out, ctx, params, texts)
+    return {"texts_not_built": lost} if lost else {}
+
+
+def emit_emboss(step, out, ctx):
+    """Text embossed into or out of a flat face: the letters, extruded from that face."""
+    texts, lost = text_picks(step)
+    if not texts or lost or step.get("profiles"):
+        raise Skip("only an emboss of recorded sketch text is translated")
+    depth = step.get("depth") or {}
+    mm = depth.get("value_mm")
+    if not mm:
+        raise Skip("no emboss depth")
+    for key in ("emboss_rotation", "emboss_shift_x", "emboss_shift_y"):
+        if abs((step.get(key) or {}).get("value_mm") or 0.0) > 1e-9:
+            raise Skip("emboss is moved or turned on its face")
+    faces = step.get("face_points") or []
+    sketches = {u["text"].get("sketch") for u in texts}
+    if len(faces) != 1 or len(sketches) != 1:
+        raise Skip("emboss on several faces or sketches")
+    plane = (ctx.get("planes") or {}).get(sketches.pop())
+    frame = plane if isinstance(plane, dict) else PLANE_FRAMES.get(plane)
+    if not frame:
+        raise Skip("the text's sketch was not translated")
+    x, y, o = frame["x_dir"], frame["y_dir"], frame["origin"]
+    n = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]]
+    if abs(sum((faces[0][i] - o[i]) * n[i] for i in range(3))) > 1e-3:
+        raise Skip("the face is not the plane of the text: curved or offset emboss")
+    # A sketch on a face looks out of the body; check against the body's box where recorded.
+    outward = 1
+    boxes = [b["bbox"] for b in step.get("bodies_after") or [] if b.get("bbox")]
+    if len(boxes) == 1:
+        lo, hi = boxes[0]
+        if sum(((lo[i] + hi[i]) / 2.0 - o[i]) * n[i] for i in range(3)) > 0:
+            outward = -1
+    into = mm < 0
+    size = depth.get("expression") or "{} mm".format(mm)
+    params = {"distance": "-({})".format(size) if into else size,
+              "operation": "cut" if into else "join",
+              "direction": "positive" if (outward > 0) != into else "negative"}
+    emit_text_extrude(step, out, ctx, params, texts)
+    return {"embossed": len(texts)}
 
 
 def _sets_of(step, size_keys):
@@ -496,11 +632,18 @@ def emit_chamfer(step, out, ctx):
 
 def emit_shell(step, out, ctx):
     pts = step.get("face_points") or []
-    t = expr(step.get("thickness"))
+    inside, outside = expr(step.get("thickness")), expr(step.get("thickness_outside"))
+    if inside and outside and (step.get("thickness") or {}).get("value_mm") \
+            and (step.get("thickness_outside") or {}).get("value_mm"):
+        raise Skip("shell grows both inward and outward")
+    if outside and (step.get("thickness_outside") or {}).get("value_mm"):
+        t, direction = outside, "outside"
+    else:
+        t, direction = inside, "inside"
     if not t:
         raise Skip("no thickness expression")
     out.append({"command": "solid.shell", "params": {"faces": pts, "thickness": t,
-                                                     "direction": "inside"}})
+                                                     "direction": direction}})
     return {"faces": len(pts)}
 
 
@@ -561,17 +704,60 @@ def axis_lies_in(frame, name):
     return abs(sum(n[k] * o[k] for k in range(3))) <= 1e-6
 
 
+def frame_point(frame, uv):
+    o, x, y = frame["origin"], frame["x_dir"], frame["y_dir"]
+    return [o[i] + uv[0] * x[i] + uv[1] * y[i] for i in range(3)]
+
+
+def axis_param(step, ctx):
+    """A revolve or pattern axis as SolidCraft takes it, in component space."""
+    ag = step.get("axis_geometry") or {}
+    obj = ag.get("object")
+    if obj in ("SketchLine",) or (step.get("axis") or {}).get("kind") == "SketchLine":
+        ax = step.get("axis") or {}
+        frame = None
+        for p in step.get("profiles") or []:
+            frame = (ctx.get("frames") or {}).get(p.get("sketch"))
+            if frame:
+                break
+        s, e = ax.get("start"), ax.get("end")
+        if frame and s and e:
+            a, b = frame_point(frame, s[:2]), frame_point(frame, e[:2])
+            return {"origin": a, "dir": [b[i] - a[i] for i in range(3)]}
+    if ag.get("geometry") in ("Cylinder", "Cone", "Torus") and ag.get("origin") and ag.get("axis"):
+        return {"origin": ag["origin"], "dir": ag["axis"]}
+    if ag.get("geometry") in ("Circle3D", "Arc3D") and ag.get("center") and ag.get("normal"):
+        return {"origin": ag["center"], "dir": ag["normal"]}
+    if ag.get("geometry") in ("InfiniteLine3D", "Line3D"):
+        if ag.get("origin") and ag.get("direction"):
+            return {"origin": ag["origin"], "dir": ag["direction"]}
+        if ag.get("start") and ag.get("end"):
+            return {"origin": ag["start"], "dir": [ag["end"][i] - ag["start"][i] for i in range(3)]}
+    raise Skip("axis not usable: {}".format(json.dumps(ag)[:200]))
+
+
 def emit_revolve(step, out, ctx):
-    name = world_axis(step.get("axis"))
-    if not name:
-        raise Skip("axis is not a world axis through the origin ({})".format(
-            "no axis captured" if not step.get("axis") else "offset or oblique"))
-    for prof in step.get("profiles") or []:
-        frame = (ctx.get("frames") or {}).get(prof.get("sketch"))
-        if not axis_lies_in(frame, name):
-            raise Skip("the {} axis does not lie in sketch {}'s plane".format(
-                name, prof.get("sketch")))
-    params = {"axis": name, "angle": expr(step.get("angle"), "360 deg"),
+    ax = step.get("axis") or {}
+    if not (ax.get("start") and ax.get("end")) and not step.get("axis_geometry"):
+        raise Skip("no axis captured")
+    # A sketch line is recorded in its sketch's own coordinates, so it cannot be read as a world
+    # axis; a construction axis or an edge is recorded in model space.
+    in_sketch = ax.get("kind") == "SketchLine" \
+        or (step.get("axis_geometry") or {}).get("object") == "SketchLine"
+    name = None if in_sketch else world_axis(ax)
+    if name:
+        for prof in step.get("profiles") or []:
+            frame = (ctx.get("frames") or {}).get(prof.get("sketch"))
+            if not axis_lies_in(frame, name):
+                raise Skip("the {} axis does not lie in sketch {}'s plane".format(
+                    name, prof.get("sketch")))
+        axis = name
+    elif ax.get("start") and ax.get("end") and not in_sketch:
+        s, e = ax["start"], ax["end"]
+        axis = {"origin": s, "dir": [e[i] - s[i] for i in range(3)]}
+    else:
+        axis = axis_param(step, ctx)
+    params = {"axis": axis, "angle": expr(step.get("angle"), "360 deg"),
               "profiles": profiles_param(step, ctx), "operation": op_of(step)}
     _sk = {(x.get("_fusion") or {}).get("sketch") for x in params["profiles"]} if isinstance(params["profiles"], list) else set()
     if len(_sk) == 1 and None not in _sk:
@@ -582,7 +768,7 @@ def emit_revolve(step, out, ctx):
     if str(step.get("extent_type")) == "2" or step.get("is_symmetric") in (True, "True"):
         params["direction"] = "symmetric"
     out.append({"command": "solid.revolve", "params": params})
-    return {"axis": name}
+    return {"axis": name or "line"}
 
 
 def emit_offset_faces(step, out, ctx):
@@ -603,6 +789,7 @@ HANDLERS = {
     "FilletFeature": emit_fillet,
     "ChamferFeature": emit_chamfer,
     "ShellFeature": emit_shell,
+    "EmbossFeature": emit_emboss,
     "DraftFeature": emit_draft,
     "RevolveFeature": emit_revolve,
     "OffsetFacesFeature": emit_offset_faces,
@@ -610,7 +797,7 @@ HANDLERS = {
 
 
 def plain_profiles(cmds):
-    """Profile picks carry Fusion's area and centroid (`_fusion`) so that rebuild_component.py can
+    """Profile picks carry Fusion's area and centroid (`_fusion`) so that f2s component can
     match them against the regions SolidCraft finds. A plain translation has no such step: pick
     each profile by the point Fusion recorded inside it."""
     for c in cmds:
@@ -620,10 +807,372 @@ def plain_profiles(cmds):
             c["params"]["profiles"] = pts or "all"
 
 
-def translate(doc, with_constraints=False):
-    """Timeline document -> (command script, coverage report)."""
+# ---------------------------------------------------------------------------
+# profiles
+# ---------------------------------------------------------------------------
+
+def match_profiles(picks, found):
+    """Indices of the SolidCraft regions that are Fusion's picks.
+
+    A single point cannot name a region: the centre of a ring lies in the hole, and a ring and
+    the disc inside it share it. Area and centroid together can. `found` maps a sketch name to the
+    profiles `sketch.inspect` reports for it.
+    """
+    out = []
+    for pick in picks:
+        f = pick["_fusion"]
+        cands = found.get(f["sketch"]) or []
+        area, cen = f.get("area"), f.get("centroid")
+        same = [q for q in cands if area and abs(q["area_mm2"] - area) <= max(0.02, 0.005 * area)]
+        if not same:
+            raise Skip("profile of area {} not found in {} (have {})".format(
+                area, f["sketch"], [round(q["area_mm2"], 3) for q in cands]))
+        # Fusion's areaProperties().centroid is in SKETCH space (recorded as "centroid_model").
+        best = min(same, key=lambda q: math.dist(q["centroid_sketch"], cen[:2]) if cen else 0)
+        if best["index"] not in out:
+            out.append(best["index"])
+    return out
+
+
+def inspect_sketches(cli, params_cmds, blocks):
+    """Draw each sketch in SolidCraft and ask what regions it has, in as few runs as possible.
+
+    Returns (found, broken): sketch name -> profiles, and sketch name -> why it could not be drawn.
+    """
+    found, broken = {}, {}
+    todo = list(blocks)
+    with tempfile.TemporaryDirectory() as work:
+        script, out = os.path.join(work, "p.json"), os.path.join(work, "r.json")
+        while todo:
+            cmds, at, owner = list(params_cmds), {}, {}
+            for name in todo:
+                for c in blocks[name]:
+                    owner[len(cmds)] = name
+                    cmds.append(c)
+                at[len(cmds)] = name
+                cmds.append({"command": "sketch.inspect", "params": {"sketch": name}})
+            with open(script, "w", encoding="utf-8") as fh:
+                json.dump({"commands": cmds}, fh)
+            if os.path.exists(out):
+                os.remove(out)
+            try:
+                subprocess.run([cli, "run", script, "--results", "--quiet", "--json-out", out],
+                               capture_output=True, text=True, timeout=300)
+                with open(out, encoding="utf-8") as fh:
+                    r = json.load(fh)
+            except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+                broken.update((n, "sketch probe failed: {}".format(type(e).__name__)) for n in todo)
+                break
+            results = r["results"] if isinstance(r, dict) else r
+            for i, name in at.items():
+                if i < len(results):
+                    found[name] = results[i].get("profiles") or []
+            todo = [n for n in todo if n not in found]
+            if not todo:
+                break
+            # A step failed and the run stopped there: drop that sketch and carry on with the rest.
+            error = (r.get("error") or {}) if isinstance(r, dict) else {}
+            bad = owner.get(error.get("step"), owner.get(len(results), todo[0]))
+            broken[bad] = str(error.get("error") or "sketch could not be built")[:200]
+            todo = [n for n in todo if n != bad]
+    return found, broken
+
+
+# ---------------------------------------------------------------------------
+# sketch text
+# ---------------------------------------------------------------------------
+
+def measure_letters(cli, draw, mask=None):
+    """Draw letters on XY, extrude them 1 mm and measure: (box low, box high, area).
+
+    `draw` is the sketch commands. The extrude takes loops inside loops as holes, so this reads
+    a text and a traced outline of it the same way. With `mask`, a second set of sketch commands,
+    only what the two have in common is measured.
+    """
+    cmds = [{"command": "sketch.create", "params": {"plane": "XY", "name": "t"}}] + draw + [
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.extrude", "params": {"sketch": "t", "distance": 1}}]
+    if mask:
+        cmds += [{"command": "sketch.create", "params": {"plane": "XY", "name": "m"}}] + mask + [
+            {"command": "sketch.finish", "params": {}},
+            {"command": "solid.extrude",
+             "params": {"sketch": "m", "distance": 1, "operation": "intersect"}}]
+    cmds.append({"command": "inspect.measure", "params": {}})
+    with tempfile.TemporaryDirectory() as work:
+        script, out = os.path.join(work, "t.json"), os.path.join(work, "r.json")
+        with open(script, "w", encoding="utf-8") as fh:
+            json.dump({"commands": cmds}, fh)
+        try:
+            subprocess.run([cli, "run", script, "--results", "--quiet", "--json-out", out],
+                           capture_output=True, text=True, timeout=300)
+            with open(out, encoding="utf-8") as fh:
+                r = json.load(fh)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+            raise Skip("could not measure the text: {}".format(type(e).__name__))
+    if isinstance(r, dict) and r.get("error"):
+        raise Skip(str(r["error"].get("error"))[:200])
+    bodies = (r["results"] if isinstance(r, dict) else r)[-1]["bodies"]
+    if not bodies:
+        raise Skip("the text drew nothing")
+    area = sum(b["volume_mm3"] for b in bodies)
+    return ([min(b["bbox"]["min"][i] for b in bodies) for i in (0, 1)],
+            [max(b["bbox"]["max"][i] for b in bodies) for i in (0, 1)], area)
+
+
+def outline_commands(lines):
+    out = []
+    for line in lines:
+        pts = [p[:2] for i, p in enumerate(line) if not i or p != line[i - 1]]
+        out += [{"command": "sketch.line", "params": {"points": [a, b]}}
+                for a, b in zip(pts, pts[1:]) if a != b]
+    return out
+
+
+FALLBACK_FONT = "Arial"
+
+
+def text_fonts(t):
+    """Fonts to try for a Fusion text, best first, each with what using it loses."""
+    name, style = t.get("font") or "", int(t.get("style") or 0)
+    face = {}
+    if style & 1:
+        face["bold"] = True
+    if style & 2:
+        face["italic"] = True
+    yield dict(face, font=name), None
+    if face:
+        yield {"font": name}, "no bold or italic face for {} here: regular used".format(name)
+    note = "font {} is not available here: {} used".format(name, FALLBACK_FONT)
+    heavy = {"bold": True} if style & 1 or "black" in name.lower() else {}
+    yield dict(heavy, font=FALLBACK_FONT), note
+    yield {}, "font {} is not available here: the default font used".format(name)
+
+
+def place_text(words, measured, box, quarter):
+    """`words`, measured as `measured` = (low, high), sized and turned to fill `box`."""
+    (lo, hi), ((x0, y0), (x1, y1)) = measured, ([box[0][0], box[0][1]], [box[1][0], box[1][1]])
+    across, up = (x1 - x0, y1 - y0) if quarter % 2 == 0 else (y1 - y0, x1 - x0)
+    scale = up / (hi[1] - lo[1])
+    height, width = words["height"] * scale, (hi[0] - lo[0]) * scale
+    gaps = len(words["text"]) - 1
+    spacing = max((across - width) / gaps, -0.25 * height) if gaps > 0 else 0.0
+    if abs(spacing) * gaps <= 0.003 * across:
+        spacing = 0.0
+    width += spacing * gaps
+    cx, cy = lo[0] * scale + width / 2.0, (lo[1] + hi[1]) * scale / 2.0
+    cos, sin = ((1, 0), (0, 1), (-1, 0), (0, -1))[quarter]
+    out = dict(words, height=round(height, 6),
+               at=[round((x0 + x1) / 2.0 - (cos * cx - sin * cy), 6),
+                   round((y0 + y1) / 2.0 - (sin * cx + cos * cy), 6)])
+    if spacing:
+        out["letter_spacing"] = round(spacing, 6)
+    if quarter:
+        out["angle"] = 90 * quarter
+    return out
+
+
+def fit_text(cli, t):
+    """Editable `sketch.text` for one Fusion text: (params, warnings, volume it stands for).
+
+    Same font where it can be had, a plain one otherwise, in the box the letters filled. The
+    words and size are what matter; anything approximated is said.
+    """
+    box = t.get("box")
+    if not box or not (t.get("words") or "").strip():
+        raise Skip("sketch text has no words or no box")
+    for face, note in text_fonts(t):
+        words = dict(face, text=t["words"].strip(), height=t.get("height_mm") or 10.0, at=[0, 0])
+        try:
+            lo, hi, _a = measure_letters(cli, [{"command": "sketch.text", "params": words}])
+        except Skip as e:
+            failed = e
+            continue
+        break
+    else:
+        raise failed
+    warnings = [note] if note else []
+    if t.get("flip_horizontal") or t.get("flip_vertical"):
+        warnings.append("mirrored in Fusion, not mirrored here")
+
+    # Which way up: the quarter turn that best covers the letters Fusion drew.
+    quarter, outline = 0, [line for line in t.get("outline") or [] if len(line) > 1]
+    if outline:
+        drawn = outline_commands(outline)
+        area = measure_letters(cli, drawn)[2]
+        best = 0.0
+        frame = _extent(outline)
+        for q in range(4):
+            trial = place_text(words, (lo, hi), frame, q)
+            # A turn the word cannot fill without letters piling up is not the way it lies.
+            (x0, y0), (x1, y1) = frame
+            across, up = (x1 - x0, y1 - y0) if q % 2 == 0 else (y1 - y0, x1 - x0)
+            width = (hi[0] - lo[0]) * up / (hi[1] - lo[1]) \
+                + trial.get("letter_spacing", 0.0) * (len(words["text"]) - 1)
+            if len(words["text"]) > 1 and width > 1.25 * across:
+                continue
+            draw = [{"command": "sketch.text", "params": trial}]
+            try:
+                own = measure_letters(cli, draw)[2]
+                both = measure_letters(cli, draw, drawn)[2]
+            except Skip:
+                continue   # nothing in common
+            # shared over combined: extra letters count against a turn as much as missing ones
+            score = both / (area + own - both)
+            if score > best:
+                quarter, best = q, score
+            if best >= 0.95:
+                break
+        if not note and best < 0.85:
+            warnings.append("letters do not line up with Fusion's: check for mirrored or turned text")
+    else:
+        warnings.append("which way up was not recorded: check it")
+
+    if note and "not available" in note and not t.get("built"):
+        warnings.append("size is from Fusion's text box, which is unreliable for a missing font")
+    params = place_text(words, (lo, hi), box, quarter)
+    area = measure_letters(cli, [{"command": "sketch.text", "params": params}])[2]
+    built, depth = t.get("built"), t.get("depth")
+    drawn_volume = area * depth if depth else 0.0
+    if built and depth and abs(drawn_volume - built) > 0.03 * built:
+        warnings.append("letters hold {:.0%} of the volume Fusion built".format(drawn_volume / built))
+    return params, warnings, built or drawn_volume
+
+
+def draw_texts(cli, cmds):
+    """The commands with each text placeholder filled in: (commands, warnings, text volume).
+
+    Sketches holding an approximated text are renamed to say so.
+    """
+    out, warnings, volume, renamed, sketch = [], [], 0.0, {}, None
+    for c in cmds:
+        if c["command"] == "sketch.create":
+            sketch = c["params"]
+        if "_fusion_text" not in c.get("params", {}):
+            out.append(c)
+            continue
+        if not cli:
+            raise Skip("sketch text needs solidcraft-cli to size it")
+        params, notes, mm3 = fit_text(cli, c["params"]["_fusion_text"])
+        out.append({"command": "sketch.text", "params": params})
+        if notes:
+            warnings += [n for n in notes if n not in warnings]
+            volume += mm3
+            renamed[sketch["name"]] = sketch["name"] + " (approximated)"
+    for c in out:
+        key = {"sketch.create": "name", "solid.extrude": "sketch"}.get(c["command"])
+        if key and c["params"].get(key) in renamed:
+            c["params"] = dict(c["params"], **{key: renamed[c["params"][key]]})
+    return out, warnings, volume
+
+
+def resolve_texts(cli, cmds, spans):
+    """Replace each text placeholder with the words that draw it.
+
+    Returns (commands, spans). A feature whose text cannot be drawn is dropped and reported, and
+    one drawn only approximately says how.
+    """
+    out, moved, at = [], [], 0
+    for rec, start, end in spans:
+        out += cmds[at:start]
+        first, at = len(out), end
+        try:
+            drawn, warnings, volume = draw_texts(cli, cmds[start:end])
+            if warnings:
+                rec.update(text_approximated=warnings, text_volume=volume)
+            out += drawn
+        except Skip as e:
+            rec.update(status="untranslated", reason=str(e))
+        moved.append((rec, first, len(out)))
+    return out + cmds[at:], moved
+
+
+def resolve_profiles(cli, cmds, spans, ctx):
+    """Replace each feature's Fusion profile picks with the SolidCraft regions that match them.
+
+    A feature whose profiles cannot be matched is dropped and reported, never guessed at.
+    """
+    wanted = {}   # command index -> sketch names its picks come from
+    for i, c in enumerate(cmds):
+        prof = c.get("params", {}).get("profiles")
+        if isinstance(prof, list) and prof and isinstance(prof[0], dict) and "_fusion" in prof[0]:
+            wanted[i] = {q["_fusion"]["sketch"] for q in prof}
+    if not wanted:
+        return cmds
+
+    needed = set().union(*wanted.values())
+    blocks, span_of = {}, {}
+    for rec, start, end in spans:
+        if start < end and cmds[start]["command"] == "sketch.create":
+            name = cmds[start]["params"]["name"]
+            if name in needed:
+                blocks[name] = cmds[start:end]
+                span_of[name] = (rec, start, end)
+    params_cmds = [c for c in cmds if c["command"] == "parameters.add"]
+    found, broken = inspect_sketches(cli, params_cmds, blocks)
+
+    drop = {}   # command index -> (record, reason)
+    for name, why in broken.items():
+        rec, start, end = span_of[name]
+        for i in range(start, end):
+            drop[i] = (rec, why)
+    for i, names in wanted.items():
+        rec = next(r for r, start, end in spans if start <= i < end)
+        picks = cmds[i]["params"]["profiles"]
+        try:
+            if len(names) != 1:
+                raise Skip("profiles come from several sketches")
+            name = next(iter(names))
+            if name in broken:
+                raise Skip("its sketch could not be drawn: " + broken[name])
+            try:
+                indices = match_profiles(picks, found)
+            except Skip as first:
+                indices = _flip_arcs(cli, cmds, params_cmds, blocks, span_of, ctx, name, picks)
+                if indices is None:
+                    raise first
+            cmds[i]["params"]["profiles"] = indices
+            cmds[i]["params"]["exact_regions"] = True
+        except Skip as e:
+            drop[i] = (rec, str(e))
+
+    for rec, why in drop.values():
+        rec.update(status="untranslated", reason=why)
+    return [c for i, c in enumerate(cmds) if i not in drop]
+
+
+def _flip_arcs(cli, cmds, params_cmds, blocks, span_of, ctx, name, picks):
+    """Fusion can hold one arc twice with its ends swapped; try the other direction of each."""
+    alts = (ctx.get("arc_alts") or {}).get(name) or []
+    if not alts or name not in span_of:
+        return None
+    _rec, start, end = span_of[name]
+    at = [k for k in alts[:4] if start <= k < end]
+    for mask in range(1, 1 << len(at)):
+        trial = copy.deepcopy(cmds[start:end])
+        for j, k in enumerate(at):
+            if mask >> j & 1:
+                p = trial[k - start]["params"]
+                p["start"], p["end"] = p["end"], p["start"]
+        found, _broken = inspect_sketches(cli, params_cmds, {name: trial})
+        try:
+            indices = match_profiles(picks, found)
+        except Skip:
+            continue
+        cmds[start:end] = trial
+        blocks[name] = trial
+        return indices
+    return None
+
+
+def translate(doc, with_constraints=False, cli=None):
+    """Timeline document -> (command script, coverage report).
+
+    With `cli`, sketch profiles are matched by area and centroid against what SolidCraft finds;
+    without it they are picked by one point each, which is often wrong.
+    """
     cmds = []
     steps = []
+    spans = []   # (step record, first command, one past last)
     ctx = {"sketches": set(), "constraints": with_constraints}
 
     # Fusion's auto-named model parameters ("d4") are driven by features, not set by hand, so
@@ -659,15 +1208,22 @@ def translate(doc, with_constraints=False):
         prm = {"name": p["name"], "expression": expression}
         if p.get("unit"):
             prm["unit"] = p["unit"]
+        if (p.get("unit") or "").lower() == "text":
+            prm.update(unit="text", expression=p["expression"].strip().strip("'\""))
         if p.get("comment"):
             prm["comment"] = p["comment"]
         if used:
             substituted[p["name"]] = used
         cmds.append({"command": "parameters.add", "params": prm})
 
+    seen_bodies = set()
     for step in doc.get("timeline", []):
         kind = step.get("entity") or "unknown"
         rec = {"index": step.get("index"), "name": step.get("name"), "entity": kind}
+        after = step.get("bodies_after") or []
+        ctx["new_bodies"] = [b for b in after
+                             if b.get("bbox") and b.get("name") not in seen_bodies]
+        seen_bodies.update(b.get("name") for b in after)
 
         if step.get("suppressed"):
             rec.update(status="skipped", reason="suppressed in Fusion")
@@ -684,6 +1240,7 @@ def translate(doc, with_constraints=False):
         try:
             detail = handler(step, cmds, ctx) or {}
             rec.update(status="translated", commands=len(cmds) - mark, **detail)
+            spans.append((rec, mark, len(cmds)))
         except Skip as e:
             del cmds[mark:]  # never leave half a feature behind
             rec.update(status="untranslated", reason=str(e))
@@ -692,7 +1249,11 @@ def translate(doc, with_constraints=False):
             rec.update(status="error", reason="{}: {}".format(type(e).__name__, e))
         steps.append(rec)
 
-    plain_profiles(cmds)
+    cmds, spans = resolve_texts(cli, cmds, spans)
+    if cli:
+        cmds = resolve_profiles(cli, cmds, spans, ctx)
+    else:
+        plain_profiles(cmds)
     done = sum(1 for s in steps if s["status"] == "translated")
     report = {
         "design": doc.get("name"),
@@ -784,7 +1345,7 @@ def compare_to_fusion(report, rel_stem, volumes):
 def one(path, out_path, cli, do_verify, with_constraints=False):
     with open(path, encoding="utf-8") as fh:
         doc = json.load(fh)
-    script, report = translate(doc, with_constraints)
+    script, report = translate(doc, with_constraints, cli if os.path.exists(cli) else None)
 
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as fh:
@@ -917,6 +1478,10 @@ def main():
         if s["status"] != "translated":
             print("  {} #{} {} - {}".format(s["status"], s["index"], s["entity"],
                                             s.get("reason", "")[:90]))
+    for s in r["steps"]:
+        if s.get("text_approximated"):
+            print("  WARNING #{} text approximated - {}".format(
+                s["index"], "; ".join(s["text_approximated"])))
     if args.verify:
         print("verify:", json.dumps(r.get("verify")))
     print("script: {}".format(out_path))
